@@ -727,6 +727,7 @@ async def api_agent_suggest_curation(
         "ok": result.ok,
         "error": result.error,
         "context_summary": result.context_summary,
+        "model": result.model,
         "context_provided": bool(user_context.strip()),
         "remove_suggestions": [
             {"symbol": s.symbol, "reason": s.reason, "category": s.category}

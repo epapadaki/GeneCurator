@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -60,6 +61,54 @@ class AgentResult:
     add_suggestions: list[Suggestion]
     context_summary: str
     error: Optional[str] = None
+    model: Optional[str] = None   # Gemini model that produced the answer
+
+
+# Gemini model used for the suggestions, then fallbacks tried in order when the
+# service is overloaded (HTTP 503) or rate-limited (429). GEMINI_MODEL in .env
+# overrides the first choice.
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash"
+GEMINI_FALLBACKS = ["gemini-2.0-flash", "gemini-flash-latest"]
+_RETRY_DELAYS_S = (2, 5)          # waits between attempts on the same model
+
+
+def _is_transient(exc: Exception) -> bool:
+    """True for errors worth retrying: overload, rate limit, timeouts."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (429, 500, 503, 504):
+        return True
+    text = str(exc).upper()
+    return any(k in text for k in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED",
+                                   "OVERLOADED", "DEADLINE_EXCEEDED", "TIMEOUT"))
+
+
+def _is_unknown_model(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    return code == 404 or "NOT_FOUND" in str(exc).upper()
+
+
+def _generate_with_retry(client, contents, config):
+    """Call Gemini, retrying transient errors and falling back to other models.
+
+    Returns (response, model_used). Raises the last error if every model fails.
+    """
+    models = [GEMINI_MODEL] + [m for m in GEMINI_FALLBACKS if m != GEMINI_MODEL]
+    last_exc: Optional[Exception] = None
+    for model in models:
+        for attempt in range(len(_RETRY_DELAYS_S) + 1):
+            try:
+                resp = client.models.generate_content(model=model, contents=contents, config=config)
+                return resp, model
+            except Exception as e:  # noqa: BLE001 - google-genai raises several types
+                last_exc = e
+                if _is_unknown_model(e):
+                    break                      # model not offered: try the next one
+                if not _is_transient(e):
+                    raise                      # a real error (bad key, bad request)
+                if attempt < len(_RETRY_DELAYS_S):
+                    time.sleep(_RETRY_DELAYS_S[attempt])
+    assert last_exc is not None
+    raise last_exc
 
 
 # ---------- prompt construction ---------------------------------------------
@@ -292,22 +341,26 @@ def suggest_curation(
 
     try:
         client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
+        response, model_used = _generate_with_retry(
+            client,
+            user_prompt,
+            types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
                 temperature=0.2,  # low temp → more consistent, less creative
                 response_mime_type="application/json",
             ),
         )
     except Exception as e:
+        busy = _is_transient(e)
         return AgentResult(
             ok=False,
             remove_suggestions=[],
             add_suggestions=[],
             context_summary="",
-            error=f"Gemini API error: {type(e).__name__}: {str(e)[:200]}",
+            error=("The Gemini service is temporarily overloaded. Please try again in a "
+                   "few minutes; the rest of GeneCurator works normally."
+                   if busy else
+                   f"Gemini API error: {type(e).__name__}: {str(e)[:200]}"),
         )
 
     raw = response.text or ""
@@ -355,4 +408,5 @@ def suggest_curation(
         remove_suggestions=remove_out,
         add_suggestions=add_out,
         context_summary=str(parsed.get("context_summary", ""))[:400],
+        model=model_used,
     )
